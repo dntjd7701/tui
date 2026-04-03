@@ -1,0 +1,6 @@
+node_modules
+state/tasks
+state/logs
+state/results
+dist
+

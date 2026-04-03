@@ -1,0 +1,23 @@
+{
+  "name": "claude-code-codex",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Claude Code 호환 사용 흐름을 Codex 엔진 위에 올린 CLI",
+  "type": "module",
+  "bin": {
+    "claude-codex": "./src/index.ts",
+    "ccx": "./src/index.ts"
+  },
+  "scripts": {
+    "start": "bun run ./src/index.ts",
+    "doctor": "bun run ./src/index.ts doctor",
+    "plan": "bun run ./src/index.ts plan",
+    "run": "bun run ./src/index.ts run",
+    "tasks": "bun run ./src/index.ts tasks",
+    "typecheck": "bunx tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.5.2",
+    "typescript": "^5.9.3"
+  }
+}
