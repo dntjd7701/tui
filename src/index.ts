@@ -4,21 +4,21 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
-import { loadConfig } from './config';
-import { buildExecPlan, buildInteractiveArgs, buildReviewArgs } from './codex';
+import { loadConfig, setActiveEngine } from './config';
+import { printBanner, shouldPrintBanner } from './banner';
+import { buildExecPlan, buildInteractiveInvocation, buildReviewInvocation, isEngineName } from './engine';
+import { buildHandoffPrompt, createHandoffDocument } from './handoff';
 import { CLI_ENTRY_FILE, ROOT_DIR } from './runtime';
 import { ensureState, getLogPath, getResultPath, listTasks, loadTask, saveTask } from './storage';
 import { runTaskWorker } from './task-runner';
-import type { ParsedArgs, RunMode, TaskRecord } from './types';
+import type { EngineName, ParsedArgs, RunMode, TaskRecord } from './types';
 import { readText } from './utils/fs';
 import { timestamp } from './utils/shell';
 
 const BOOLEAN_FLAGS = new Set(['foreground', 'print', 'help', 'h']);
-const PASSTHROUGH_COMMANDS = new Set([
+const CODEX_ONLY_PASSTHROUGH_COMMANDS = new Set([
   'resume',
   'mcp',
-  'login',
-  'logout',
   'completion',
   'features',
   'fork',
@@ -37,16 +37,20 @@ Usage:
   bun run ./src/index.ts <command> [options]
 
 Commands:
-  run [--foreground] "<prompt>"   관리형 codex exec 실행
+  run [--foreground] "<prompt>"   관리형 엔진 실행
   plan "<prompt>"                 실제 실행 계획 출력
+  engine                          현재 엔진 확인
+  engine set <name>               엔진 전환
+  engine toggle                   codex/copilot 전환
+  switch <name> [note]            handoff JSON 생성 후 target 엔진 실행
   tasks                           저장된 작업 목록
   task <task-id>                  작업 상세 JSON
   logs <task-id>                  작업 로그 출력
   retry <task-id>                 동일 prompt로 재실행
   cancel <task-id>                실행 중 작업 취소
-  doctor                          codex/bun/config 상태 점검
-  review [args...]                codex review 위임
-  auth login|logout               codex 인증 위임
+  doctor                          엔진/bun/config 상태 점검
+  review [args...]                현재 엔진 review 위임
+  auth login|logout               현재 엔진 인증 위임
   resume [args...]                codex resume 위임
   mcp [args...]                   codex mcp 위임
 
@@ -96,11 +100,12 @@ function parseArgs(argv: string[]): ParsedArgs {
   return { flags, positionals };
 }
 
-function createTask(rootDir: string, prompt: string, workingDirectory: string): TaskRecord {
+function createTask(rootDir: string, prompt: string, workingDirectory: string, engine: EngineName): TaskRecord {
   const id = randomUUID();
   return {
     id,
     prompt,
+    engine,
     status: 'queued',
     createdAt: timestamp(),
     updatedAt: timestamp(),
@@ -130,7 +135,7 @@ async function createManagedTask(prompt: string, runMode: RunMode): Promise<Task
   await ensureState(ROOT_DIR);
   const config = await loadConfig(ROOT_DIR);
   const workingDirectory = resolve(ROOT_DIR, config.workingDirectory);
-  const task = createTask(ROOT_DIR, prompt, workingDirectory);
+  const task = createTask(ROOT_DIR, prompt, workingDirectory, config.activeEngine);
   await saveTask(ROOT_DIR, task);
 
   const pid = await startWorker(ROOT_DIR, task.id, runMode);
@@ -143,7 +148,7 @@ async function createManagedTask(prompt: string, runMode: RunMode): Promise<Task
 async function runManagedForeground(prompt: string): Promise<number> {
   await ensureState(ROOT_DIR);
   const config = await loadConfig(ROOT_DIR);
-  const task = createTask(ROOT_DIR, prompt, resolve(ROOT_DIR, config.workingDirectory));
+  const task = createTask(ROOT_DIR, prompt, resolve(ROOT_DIR, config.workingDirectory), config.activeEngine);
   await saveTask(ROOT_DIR, task);
 
   const code = await runTaskWorker(ROOT_DIR, task.id);
@@ -157,10 +162,9 @@ async function runManagedForeground(prompt: string): Promise<number> {
   return code;
 }
 
-async function forwardToCodex(args: string[]): Promise<number> {
-  const config = await loadConfig(ROOT_DIR);
-  const child = spawn(config.codex.command, args, {
-    cwd: resolve(ROOT_DIR, config.workingDirectory),
+async function forwardToEngine(command: string, args: string[], workingDirectory: string): Promise<number> {
+  const child = spawn(command, args, {
+    cwd: workingDirectory,
     env: process.env,
     stdio: 'inherit',
   });
@@ -178,6 +182,55 @@ async function planCommand(prompt: string): Promise<void> {
   const config = await loadConfig(ROOT_DIR);
   const plan = buildExecPlan(ROOT_DIR, config, prompt);
   console.log(JSON.stringify(plan, null, 2));
+}
+
+async function engineCommand(args: string[]): Promise<number> {
+  const config = await loadConfig(ROOT_DIR);
+  const action = args[0];
+
+  if (!action || action === 'show') {
+    console.log(`activeEngine: ${config.activeEngine}`);
+    console.log('available: codex, copilot');
+    return 0;
+  }
+
+  if (action === 'toggle') {
+    const next = config.activeEngine === 'codex' ? 'copilot' : 'codex';
+    await setActiveEngine(ROOT_DIR, next);
+    console.log(`activeEngine switched to: ${next}`);
+    return 0;
+  }
+
+  if (action === 'set') {
+    const target = args[1];
+    if (!target || !isEngineName(target)) {
+      throw new Error('engine set 은 codex 또는 copilot만 지원한다.');
+    }
+    await setActiveEngine(ROOT_DIR, target);
+    console.log(`activeEngine switched to: ${target}`);
+    return 0;
+  }
+
+  throw new Error('사용법: engine | engine show | engine set codex|copilot | engine toggle');
+}
+
+async function switchCommand(args: string[]): Promise<number> {
+  const target = args[0];
+  if (!target || !isEngineName(target)) {
+    throw new Error('switch 는 codex 또는 copilot만 지원한다.');
+  }
+
+  const note = args.slice(1).join(' ').trim();
+  const config = await loadConfig(ROOT_DIR);
+  const { handoff, path } = await createHandoffDocument(ROOT_DIR, config, target, note);
+  const updatedConfig = await setActiveEngine(ROOT_DIR, target);
+  const prompt = buildHandoffPrompt(handoff, path);
+  const prepared = buildInteractiveInvocation(ROOT_DIR, updatedConfig, [prompt], target);
+
+  console.log(`handoff saved: ${path}`);
+  console.log(`switching ${handoff.sourceEngine} -> ${handoff.targetEngine}`);
+
+  return await forwardToEngine(prepared.command, prepared.args, resolve(ROOT_DIR, updatedConfig.workingDirectory));
 }
 
 async function runCommand(prompt: string, foreground: boolean): Promise<number> {
@@ -200,7 +253,7 @@ async function runCommand(prompt: string, foreground: boolean): Promise<number> 
 async function tasksCommand(): Promise<void> {
   const tasks = await listTasks(ROOT_DIR);
   for (const task of tasks) {
-    console.log(`${task.id} | ${task.status} | ${task.createdAt} | ${task.prompt}`);
+    console.log(`${task.id} | ${task.engine} | ${task.status} | ${task.createdAt} | ${task.prompt}`);
   }
 }
 
@@ -215,7 +268,13 @@ async function logsCommand(taskId: string): Promise<void> {
 
 async function retryCommand(taskId: string): Promise<number> {
   const task = await loadTask(ROOT_DIR, taskId);
-  const retried = await createManagedTask(task.prompt, 'background');
+  const config = await loadConfig(ROOT_DIR);
+  const workingDirectory = resolve(ROOT_DIR, config.workingDirectory);
+  const retried = createTask(ROOT_DIR, task.prompt, workingDirectory, task.engine);
+  await saveTask(ROOT_DIR, retried);
+  retried.workerPid = await startWorker(ROOT_DIR, retried.id, 'background');
+  retried.updatedAt = timestamp();
+  await saveTask(ROOT_DIR, retried);
   console.log(`retry task created: ${retried.id}`);
   console.log(`worker pid: ${retried.workerPid}`);
   return 0;
@@ -255,20 +314,21 @@ async function doctorCommand(): Promise<number> {
   await ensureState(ROOT_DIR);
   const config = await loadConfig(ROOT_DIR);
   const taskCount = (await listTasks(ROOT_DIR)).length;
-  const checks: Array<{ label: string; args: string[] }> = [
-    { label: 'codex', args: ['--version'] },
-    { label: 'bun', args: ['--version'] },
+  const checks: Array<{ label: string; command: string; args: string[]; required: boolean }> = [
+    { label: 'codex', command: config.engines.codex.command, args: ['--version'], required: config.activeEngine === 'codex' },
+    { label: 'copilot', command: config.engines.copilot.command, args: ['--version'], required: config.activeEngine === 'copilot' },
+    { label: 'bun', command: 'bun', args: ['--version'], required: true },
   ];
 
+  console.log(`activeEngine: ${config.activeEngine}`);
   console.log(`root: ${ROOT_DIR}`);
   console.log(`workingDirectory: ${resolve(ROOT_DIR, config.workingDirectory)}`);
   console.log(`taskCount: ${taskCount}`);
   console.log(`compatibilityPreamble: ${config.compatibilityPreamble ? 'configured' : 'empty'}`);
 
   for (const check of checks) {
-    const command = check.label === 'bun' ? 'bun' : config.codex.command;
     const code = await new Promise<number>(resolveCode => {
-      const child = spawn(command, check.args, {
+      const child = spawn(check.command ?? 'bun', check.args, {
         cwd: ROOT_DIR,
         env: process.env,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -286,7 +346,7 @@ async function doctorCommand(): Promise<number> {
         resolveCode(1);
       });
     });
-    if (code !== 0) {
+    if (code !== 0 && check.required) {
       return 1;
     }
   }
@@ -296,14 +356,32 @@ async function doctorCommand(): Promise<number> {
 
 async function passthroughReview(args: string[]): Promise<number> {
   const config = await loadConfig(ROOT_DIR);
-  const prepared = buildReviewArgs(ROOT_DIR, config, args);
-  return await forwardToCodex(prepared.args);
+  const prepared = buildReviewInvocation(ROOT_DIR, config, args);
+  return await forwardToEngine(prepared.command, prepared.args, resolve(ROOT_DIR, config.workingDirectory));
 }
 
 async function passthroughInteractive(args: string[]): Promise<number> {
   const config = await loadConfig(ROOT_DIR);
-  const prepared = buildInteractiveArgs(ROOT_DIR, config, args);
-  return await forwardToCodex(prepared.args);
+  const prepared = buildInteractiveInvocation(ROOT_DIR, config, args);
+  return await forwardToEngine(prepared.command, prepared.args, resolve(ROOT_DIR, config.workingDirectory));
+}
+
+async function passthroughCodexOnly(command: string, args: string[]): Promise<number> {
+  const config = await loadConfig(ROOT_DIR);
+  if (config.activeEngine !== 'codex') {
+    throw new Error(`현재 엔진 '${config.activeEngine}'에서는 '${command}' 명령 passthrough를 지원하지 않는다.`);
+  }
+  return await forwardToEngine(config.engines.codex.command, [command, ...args], resolve(ROOT_DIR, config.workingDirectory));
+}
+
+async function forwardAuth(args: string[]): Promise<number> {
+  const config = await loadConfig(ROOT_DIR);
+  const target = args[0];
+  if (target !== 'login' && target !== 'logout') {
+    throw new Error('auth는 login 또는 logout만 지원한다.');
+  }
+  const active = config.engines[config.activeEngine];
+  return await forwardToEngine(active.command, [target, ...args.slice(1)], resolve(ROOT_DIR, config.workingDirectory));
 }
 
 async function main(): Promise<void> {
@@ -311,6 +389,13 @@ async function main(): Promise<void> {
   const rawArgs = process.argv.slice(2);
   const parsed = parseArgs(rawArgs);
   const [first, ...rest] = parsed.positionals;
+
+  if (first !== '__worker') {
+    const config = await loadConfig(ROOT_DIR);
+    if (shouldPrintBanner(first, Boolean(parsed.flags.print))) {
+      printBanner(config.activeEngine);
+    }
+  }
 
   if (parsed.flags.help || first === 'help') {
     printHelp();
@@ -347,6 +432,12 @@ async function main(): Promise<void> {
     case 'run':
       process.exitCode = await runCommand(rest.join(' ').trim(), Boolean(parsed.flags.foreground));
       return;
+    case 'engine':
+      process.exitCode = await engineCommand(rest);
+      return;
+    case 'switch':
+      process.exitCode = await switchCommand(rest);
+      return;
     case 'tasks':
       await tasksCommand();
       return;
@@ -381,18 +472,11 @@ async function main(): Promise<void> {
       process.exitCode = await passthroughReview(rest);
       return;
     case 'auth':
-      if (rest[0] === 'login') {
-        process.exitCode = await forwardToCodex(['login', ...rest.slice(1)]);
-        return;
-      }
-      if (rest[0] === 'logout') {
-        process.exitCode = await forwardToCodex(['logout', ...rest.slice(1)]);
-        return;
-      }
-      throw new Error('auth는 login 또는 logout만 지원한다.');
+      process.exitCode = await forwardAuth(rest);
+      return;
     default:
-      if (PASSTHROUGH_COMMANDS.has(first)) {
-        process.exitCode = await forwardToCodex([first, ...rest]);
+      if (CODEX_ONLY_PASSTHROUGH_COMMANDS.has(first)) {
+        process.exitCode = await passthroughCodexOnly(first, rest);
         return;
       }
       process.exitCode = await passthroughInteractive(rawArgs);

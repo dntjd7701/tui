@@ -2,5 +2,5 @@ node_modules
 state/tasks
 state/logs
 state/results
+state/handoffs
 dist
-

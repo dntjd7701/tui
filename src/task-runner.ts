@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { loadConfig } from './config';
-import { buildTaskExecArgs } from './codex';
+import { buildTaskExecInvocation } from './engine';
 import { loadTask, saveTask } from './storage';
 import type { TaskRecord } from './types';
 import { appendText, readText } from './utils/fs';
@@ -14,7 +14,7 @@ async function appendLog(task: TaskRecord, message: string): Promise<void> {
 export async function runTaskWorker(rootDir: string, taskId: string): Promise<number> {
   const config = await loadConfig(rootDir);
   const task = await loadTask(rootDir, taskId);
-  const args = buildTaskExecArgs(rootDir, config, task);
+  const invocation = buildTaskExecInvocation(rootDir, config, task);
 
   let cancelled = false;
   let activeChild: ReturnType<typeof spawn> | undefined;
@@ -31,15 +31,15 @@ export async function runTaskWorker(rootDir: string, taskId: string): Promise<nu
   task.workerPid = process.pid;
   await saveTask(rootDir, task);
   await appendLog(task, `worker started pid=${process.pid}`);
-  await appendLog(task, `spawn ${shellEscape(config.codex.command)} ${args.map(shellEscape).join(' ')}`);
+  await appendLog(task, `spawn ${shellEscape(invocation.command)} ${invocation.args.map(shellEscape).join(' ')}`);
 
-  const child = spawn(config.codex.command, args, {
+  const child = spawn(invocation.command, invocation.args, {
     cwd: task.workingDirectory,
     env: process.env,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   activeChild = child;
-  task.codexPid = child.pid;
+  task.enginePid = child.pid;
   task.updatedAt = timestamp();
   await saveTask(rootDir, task);
 
@@ -65,7 +65,7 @@ export async function runTaskWorker(rootDir: string, taskId: string): Promise<nu
   });
 
   task.exitCode = exitCode;
-  task.codexPid = undefined;
+  task.enginePid = undefined;
 
   if (cancelled) {
     task.status = 'cancelled';
@@ -77,7 +77,11 @@ export async function runTaskWorker(rootDir: string, taskId: string): Promise<nu
     return 1;
   }
 
-  const resultText = await readText(task.resultFile).catch(() => '');
+  const stdout = Buffer.concat(stdoutChunks).toString('utf8').trim();
+  const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+  const fileText = await readText(task.resultFile).catch(() => '');
+  const resultText = fileText.trim() || stdout || stderr;
+
   if (exitCode === 0 && resultText.trim()) {
     task.status = 'completed';
     task.completedAt = timestamp();
@@ -89,8 +93,6 @@ export async function runTaskWorker(rootDir: string, taskId: string): Promise<nu
     return 0;
   }
 
-  const stdout = Buffer.concat(stdoutChunks).toString('utf8').trim();
-  const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
   task.status = 'failed';
   task.completedAt = timestamp();
   task.updatedAt = timestamp();
@@ -99,4 +101,3 @@ export async function runTaskWorker(rootDir: string, taskId: string): Promise<nu
   await appendLog(task, `task failed: ${task.lastError}`);
   return 1;
 }
-

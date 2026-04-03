@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import type { TaskRecord } from './types';
+import type { HandoffDocument, TaskRecord } from './types';
 import { ensureDir, readJson, readJsonFiles, writeJson } from './utils/fs';
 
 export function getStatePaths(rootDir: string) {
@@ -9,6 +9,7 @@ export function getStatePaths(rootDir: string) {
     tasksDir: resolve(stateDir, 'tasks'),
     logsDir: resolve(stateDir, 'logs'),
     resultsDir: resolve(stateDir, 'results'),
+    handoffsDir: resolve(stateDir, 'handoffs'),
   };
 }
 
@@ -17,6 +18,7 @@ export async function ensureState(rootDir: string): Promise<void> {
   await ensureDir(paths.tasksDir);
   await ensureDir(paths.logsDir);
   await ensureDir(paths.resultsDir);
+  await ensureDir(paths.handoffsDir);
 }
 
 export function getTaskPath(rootDir: string, id: string): string {
@@ -29,6 +31,10 @@ export function getLogPath(rootDir: string, id: string): string {
 
 export function getResultPath(rootDir: string, id: string): string {
   return resolve(getStatePaths(rootDir).resultsDir, `${id}.md`);
+}
+
+export function getHandoffPath(rootDir: string, id: string): string {
+  return resolve(getStatePaths(rootDir).handoffsDir, `${id}.json`);
 }
 
 export async function saveTask(rootDir: string, task: TaskRecord): Promise<void> {
@@ -44,3 +50,8 @@ export async function listTasks(rootDir: string): Promise<TaskRecord[]> {
   return tasks.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
+export async function saveHandoff(rootDir: string, handoff: HandoffDocument): Promise<string> {
+  const path = getHandoffPath(rootDir, handoff.handoffId);
+  await writeJson(path, handoff);
+  return path;
+}
